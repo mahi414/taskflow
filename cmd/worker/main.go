@@ -5,11 +5,73 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"sync"
 	"time"
+
+	"github.com/jackc/pgx/v5/pgxpool"
 
 	"taskflow/internal/database"
 	"taskflow/internal/queue"
 )
+
+func startLeaseRenewal(
+	jobID string,
+	workerID string,
+	pool *pgxpool.Pool,
+) (func(), <-chan error) {
+
+	stop := make(chan struct{})
+	done := make(chan struct{})
+	lost := make(chan error, 1)
+
+	var once sync.Once
+
+	go func() {
+		defer close(done)
+
+		ticker := time.NewTicker(10 * time.Second)
+		defer ticker.Stop()
+
+		for {
+			select {
+			case <-ticker.C:
+				ctx, cancel := context.WithTimeout(
+					context.Background(),
+					5*time.Second,
+				)
+
+				err := queue.RenewLease(
+					ctx,
+					pool,
+					jobID,
+					workerID,
+				)
+
+				cancel()
+
+				if err != nil {
+					log.Println("Lease renewal failed:", err)
+					lost <- err
+					return
+				}
+
+				log.Println("Lease renewed for job:", jobID)
+
+			case <-stop:
+				return
+			}
+		}
+	}()
+
+	stopRenewal := func() {
+		once.Do(func() {
+			close(stop)
+			<-done
+		})
+	}
+
+	return stopRenewal, lost
+}
 
 func main() {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -102,12 +164,32 @@ func main() {
 			continue
 		}
 
+		stopLeaseRenewal, leaseLost := startLeaseRenewal(
+			job.ID,
+			workerID,
+			pool,
+		)
+
 		// Execute job
 		fmt.Println("Executing job...")
 
 		var executionErr error
 
 		switch job.Type {
+
+		case "long_test":
+			fmt.Println("Starting long-running job...")
+
+			select {
+			case <-time.After(25 * time.Second):
+				fmt.Println("Long-running job finished!")
+
+			case err := <-leaseLost:
+				executionErr = fmt.Errorf(
+					"job execution stopped because lease was lost: %w",
+					err,
+				)
+			}
 		case "send_email":
 			fmt.Println("Simulating email delivery...")
 			fmt.Println("Email payload:", string(job.Payload))
@@ -124,6 +206,9 @@ func main() {
 		// Handle failed execution
 		if executionErr != nil {
 
+			// Stop renewing before changing job ownership.
+			stopLeaseRenewal()
+
 			// Record failed attempt
 			failureCtx, failureCancel := context.WithTimeout(
 				context.Background(),
@@ -133,10 +218,10 @@ func main() {
 			_, historyErr := pool.Exec(
 				failureCtx,
 				`UPDATE job_attempts
-            SET finished_at = NOW(),
-                outcome = 'failure',
-                error = $1
-            WHERE id = $2`,
+                SET finished_at = NOW(),
+                    outcome = 'failure',
+                    error = $1
+                WHERE id = $2`,
 				executionErr.Error(),
 				attemptID,
 			)
@@ -171,30 +256,37 @@ func main() {
 			continue
 		}
 
+		stopLeaseRenewal()
+
 		// Acknowledge successful execution
 		completeCtx, completeCancel := context.WithTimeout(
 			context.Background(),
 			5*time.Second,
 		)
 
-		_, err = pool.Exec(
+		tag, err := pool.Exec(
 			completeCtx,
 			`UPDATE jobs
-			 SET status = 'completed',
-			     completed_at = NOW(),
-			     locked_by = NULL,
-			     lease_expires_at = NULL
-			 WHERE id = $1
-			   AND status = 'active'
-			   AND locked_by = $2`,
+            SET status = 'completed',
+                completed_at = NOW(),
+                locked_by = NULL,
+                lease_expires_at = NULL
+            WHERE id = $1
+            AND status = 'active'
+            AND locked_by = $2
+            AND lease_expires_at > NOW()`,
 			job.ID,
 			workerID,
 		)
-
 		completeCancel()
 
 		if err != nil {
 			log.Println("Failed to complete job:", err)
+			continue
+		}
+
+		if tag.RowsAffected() != 1 {
+			log.Println("Job completion rejected: lease expired or ownership lost")
 			continue
 		}
 
@@ -218,6 +310,8 @@ func main() {
 		if historyErr != nil {
 			log.Println("Failed to update attempt history:", historyErr)
 		}
+
+		stopLeaseRenewal()
 
 		fmt.Println("Job completed successfully!")
 	}
