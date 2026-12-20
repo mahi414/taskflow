@@ -12,6 +12,8 @@ import (
 
 	"taskflow/internal/database"
 	"taskflow/internal/queue"
+
+	"taskflow/internal/recovery"
 )
 
 func startLeaseRenewal(
@@ -84,6 +86,14 @@ func main() {
 	defer pool.Close()
 
 	fmt.Println("Worker connected to PostgreSQL!")
+
+	// Start automatic job recovery
+	recoveryCtx, stopRecovery := context.WithCancel(
+		context.Background(),
+	)
+	defer stopRecovery()
+
+	go recovery.StartRecoveryLoop(recoveryCtx, pool)
 
 	hostname, err := os.Hostname()
 	if err != nil {
