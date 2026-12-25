@@ -19,8 +19,6 @@ TaskFlow separates request handling from background execution. The API accepts w
 | 5. Worker ownership | Detect jobs held by workers that stop making progress | Lease expiry and renewal *(renewal/completion edge case being fixed)* |
 | 6. Recovery & operations | Recover abandoned work and operate safely | Recovery, observability, and operational hardening remain in progress |
 
-> **Project status:** Active development. The core API, worker process, database-backed claiming, handler execution, and retry flow have been implemented and exercised. Lease renewal/completion and production-hardening features are still being validated. This README distinguishes implemented behavior from work in progress.
-
 ---
 
 ## 🏗️ System Architecture
